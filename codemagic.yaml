@@ -25,6 +25,10 @@ workflows:
     # workflow 的同档上限，若首跑超时先看缓存与分步耗时，不要先加并发。
     max_build_duration: 60
     environment:
+      # Codemagic 应用里的环境变量组 skydive（含 SKYDIVE_BUNDLE_ID 定案值），
+      # 构建时注入并覆盖下面 vars 里的占位值；不引用该组变量进不了 workflow。
+      groups:
+        - skydive
       xcode: "27.2"
       vars:
         # 最终 bundle id 必须在构建期就定死：Info.plist 的
@@ -40,9 +44,14 @@ workflows:
         SKYDIVE_BUNDLE_ID: "com.example.skydive.prototype"
     # 原型阶段只手工触发，不设分支/PR 自动触发，避免与紫序构建抢
     # 个人账号唯一的并发槽（Codemagic 个人账号同时只能跑 1 个构建）。
+    # branch_patterns 不能为空（Codemagic 校验要求至少一项），这里给 main
+    # 只是过校验/限定范围；events 为空，仍不会有任何自动触发，构建只能手工发起。
     triggering:
       events: []
-      branch_patterns: []
+      branch_patterns:
+        - pattern: main
+          include: true
+          source: true
     scripts:
       - name: Record toolchain
         script: |
