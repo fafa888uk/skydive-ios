@@ -1,0 +1,255 @@
+# =============================================================================
+# skydive-ios 独立原型构建 — Codemagic workflow 草案（DRAFT，未触发）
+#
+# 目标：先产出「未签名 IPA」走紫序既有重签线（证书 ID 全量签），不在本工程
+# 新开 Apple 签名团队线。步骤拆解自上游 Scripts/build-macos.sh，但不整段
+# 调用它：原脚本结尾的 `swift test` 含主机侧诊断、且最后一步是给真机
+# 手工签名安装写的，不适合 CI；本草案把它的构建段拆成可定位失败点的
+# 独立步骤，测试段单独保留为可选步（默认注释，见文末）。
+#
+# 放置位置：skydive-ios 源码仓库根目录（fork 仓库 fafa888uk/skydive-ios，
+# 该仓库尚未建，见说明文档）。不要放进 LilaShift-3.0 仓库。
+#
+# 依据：
+# - 审计：~/workspace/projects/skydive-ios-audit/INTEGRATION-AUDIT.md 第 4.1、4.4 节
+# - 上游构建脚本：Scripts/build-macos.sh / bootstrap.py / build-glide-pairing.sh
+#   / package-unsigned.py（均为只读参考，本草案在 Codemagic 构建机上执行它们）
+# - 紫序现有配置：LilaShift-3.0 codemagic.yaml（mac_mini_m4 + Xcode 27.2 组合）
+# =============================================================================
+
+workflows:
+  skydive-ios-unsigned:
+    name: Skydive iOS prototype — unsigned IPA for LilaShift resign line (M4)
+    instance_type: mac_mini_m4
+    # Rust FFI（DeviceHub）+ WebRTC 解析首次构建较慢；60 分钟是紫序现有
+    # workflow 的同档上限，若首跑超时先看缓存与分步耗时，不要先加并发。
+    max_build_duration: 60
+    environment:
+      xcode: "27.2"
+      vars:
+        # 最终 bundle id 必须在构建期就定死：Info.plist 的
+        # BGTaskSchedulerPermittedIdentifiers 通配是
+        # $(PRODUCT_BUNDLE_IDENTIFIER).probe.*，构建时展开为本值。
+        # 若重签线最终换了包名，通配对不上、BGContinuedProcessingTask
+        # 注册失败（上游有 signingConfigurationMismatch 状态专门报这个）。
+        # 两个解法二选一，触发前必须定（见说明文档）：
+        #   A) 重签线沿用此 id（证书 ID 全量签按 profile 的 id 签）；
+        #   B) 签名前对未签名 IPA 跑 Scripts/configure-background-identifier.py
+        #      把通配改写成最终 id（该脚本只改这一项且拒绝已签名产物）。
+        # 占位值，触发前在 Codemagic app 的环境变量里改成定案值，不要提交真值进仓库。
+        SKYDIVE_BUNDLE_ID: "com.example.skydive.prototype"
+    # 原型阶段只手工触发，不设分支/PR 自动触发，避免与紫序构建抢
+    # 个人账号唯一的并发槽（Codemagic 个人账号同时只能跑 1 个构建）。
+    triggering:
+      events: []
+      branch_patterns: []
+    scripts:
+      - name: Record toolchain
+        script: |
+          set -euo pipefail
+          mkdir -p "$CM_BUILD_DIR/ci-evidence"
+          git rev-parse HEAD | tee "$CM_BUILD_DIR/ci-evidence/source-commit.txt"
+          uname -m | tee "$CM_BUILD_DIR/ci-evidence/runner-architecture.txt"
+          xcodebuild -version | tee "$CM_BUILD_DIR/ci-evidence/xcode-version.txt"
+          swift --version | tee "$CM_BUILD_DIR/ci-evidence/swift-version.txt"
+          # 上游 build-macos.sh 只断言大版本：grep -E '^Xcode 27(\.|$)'
+          grep -E '^Xcode 27(\.|$)' "$CM_BUILD_DIR/ci-evidence/xcode-version.txt"
+
+      - name: Install build tools (XcodeGen, ripgrep, Rust)
+        script: |
+          set -euo pipefail
+          # build-macos.sh 的工具清单：python3 git rustup cargo rg xcodegen xcodebuild
+          # Codemagic 镜像自带 python3/git/xcodebuild，其余三个按需装。
+          command -v xcodegen >/dev/null || brew install xcodegen
+          command -v rg >/dev/null || brew install ripgrep
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain none
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          # 上游钉版：RUSTUP_TOOLCHAIN=1.95.0（build-macos.sh 原文）
+          export RUSTUP_TOOLCHAIN=1.95.0
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          rustup target add --toolchain "$RUSTUP_TOOLCHAIN" \
+            aarch64-apple-ios aarch64-apple-ios-sim
+          rustup show | tee "$CM_BUILD_DIR/ci-evidence/rustup-show.txt"
+
+      - name: Write Local.xcconfig (unsigned route, no team)
+        script: |
+          set -euo pipefail
+          test -n "${SKYDIVE_BUNDLE_ID:-}"
+          # 无签名路线：PROBE_TEAM 留空。project.yml 里
+          # DEVELOPMENT_TEAM: $(PROBE_TEAM) + CODE_SIGN_STYLE: Automatic
+          # 在 CODE_SIGNING_ALLOWED=NO 的构建里不参与签名；若该步在
+          # 构建步报「requires a development team」，按说明文档的预案
+          # 在构建命令上追加 CODE_SIGN_STYLE=Manual 覆盖，不要为此配团队。
+          cat > Config/Local.xcconfig <<EOF
+          PROBE_BUNDLE_ID = $SKYDIVE_BUNDLE_ID
+          PROBE_TEAM =
+          EOF
+          cat Config/Local.xcconfig
+
+      - name: Bootstrap self-check
+        script: |
+          set -euo pipefail
+          # 上游自带：校验 bootstrap 的钉版/哈希逻辑本身没有被改动。
+          python3 Scripts/test-bootstrap.py
+
+      - name: Fetch pinned DeviceHub and apply hashed patches
+        script: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          export RUSTUP_TOOLCHAIN=1.95.0
+          # Scripts/bootstrap.py 做四件事（只读审计已核）：
+          # 1) 按 dependencies.json 钉版 clone JaviSoto/device-hub-ios
+          #    revision 1fcdfb0a6799b62f05625d0cbb359bec57256b94 到 .build/devicehub
+          #    （--no-checkout --filter=blob:none 后 detach checkout，并 rev-parse 验版）；
+          # 2) 校验 Patches/devicehub-media-diagnostics.patch 的 SHA-256 与
+          #    每个目标文件的 before/after 哈希后 git apply（哈希对不上直接失败，
+          #    且拒绝覆盖已有改动的 checkout——所以不要跨构建缓存 .build 目录）；
+          # 3) 跑 devicehub 自带的 BuildSupport/bootstrap_idevice.py 准备
+          #    其内含的补丁版 idevice Rust 依赖。
+          python3 Scripts/bootstrap.py
+          git -C .build/devicehub rev-parse HEAD \
+            | tee "$CM_BUILD_DIR/ci-evidence/devicehub-revision.txt"
+          grep -Fx '1fcdfb0a6799b62f05625d0cbb359bec57256b94' \
+            "$CM_BUILD_DIR/ci-evidence/devicehub-revision.txt"
+
+      - name: Build DeviceHubFFI xcframework (glide-pairing)
+        script: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          export RUSTUP_TOOLCHAIN=1.95.0
+          # Scripts/build-glide-pairing.sh（只读审计已核）：在 .build/glide-pairing
+          # 私有副本上——校验并应用 dependencies.json 的 rustLockPatch
+          # （Cargo.lock before/after SHA-256 双验）、给 Vendor/idevice 打
+          # 远程配对源码补丁（六位码预置、Ed25519 签名路径）、给
+          # DeviceHubFFI/src/protocol.rs 打补丁（Home 键命令、截图服务复用、
+          # 配对码回吐）、跑 enable-quick-launch.py，再调
+          # build-protocol-xcframework.sh 编出 DeviceHubFFI.xcframework 并
+          # rsync 回 .build/devicehub/Rust/Artifacts/。
+          bash Scripts/build-glide-pairing.sh
+          test -d .build/devicehub/Rust/Artifacts/DeviceHubFFI.xcframework
+
+      - name: Generate Xcode project and resolve packages
+        script: |
+          set -euo pipefail
+          xcodegen generate --spec project.yml
+          # 包解析：本地包 CellUse（根 Package.swift）、CellUseNative（Runtime/）、
+          # DeviceHubKit（.build/devicehub/Packages/DeviceHubKit），
+          # 远程包 stasel/WebRTC exactVersion 159.0.0（体积大，首跑慢属预期）。
+          xcodebuild -resolvePackageDependencies \
+            -project CellUseDemo.xcodeproj -scheme CellUseDemo
+
+      - name: Build unsigned device app
+        script: |
+          set -euo pipefail
+          # 与上游 build-macos.sh 同口径：Debug 配置 + generic iOS 真机目标 +
+          # CODE_SIGNING_ALLOWED=NO，不导入任何签名材料。
+          # 注意：上游发布演示也是 Debug 构建打包（package-unsigned.py 写死
+          # 读 Debug-iphoneos 产物路径）。原型阶段保持与上游一致，不要擅自
+          # 改 Release——改了要同步改打包脚本的产物路径，且未验证。
+          xcodebuild -project CellUseDemo.xcodeproj -scheme CellUseDemo \
+            -skipMacroValidation \
+            -configuration Debug -destination 'generic/platform=iOS' \
+            -derivedDataPath .build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO build \
+            2>&1 | tee "$CM_BUILD_DIR/ci-evidence/xcodebuild-build.log"
+          test -x .build/DerivedData/Build/Products/Debug-iphoneos/CellUseDemo.app/CellUseDemo
+
+      - name: Package unsigned IPA
+        script: |
+          set -euo pipefail
+          # Scripts/package-unsigned.py：把 .app 按 Payload/ 结构压成
+          # .build/cell-use-demo-unsigned.ipa（保留符号链接与权限位）。
+          # 它不是可安装包（脚本原文自述 "This is not a signed installable IPA"），
+          # 且内置一道守卫：主二进制或 dylib 里检出私有 AVConference 接收器
+          # 字符串直接失败——这道守卫必须保留，不要绕。
+          python3 Scripts/package-unsigned.py
+          mkdir -p "$CM_BUILD_DIR/ipa"
+          cp .build/cell-use-demo-unsigned.ipa "$CM_BUILD_DIR/ipa/"
+          (cd "$CM_BUILD_DIR/ipa" && shasum -a 256 cell-use-demo-unsigned.ipa | tee SHA256SUMS)
+
+      - name: Verify unsigned IPA structure (three components)
+        script: |
+          set -euo pipefail
+          # 未签名阶段只能验「结构完整性」：三组件齐全、id 父子关系、
+          # 隧道扩展类型、BGTask 通配与主 id 一致。签名完整性（每个组件的
+          # codesign 与 packet-tunnel-provider entitlement）必须在重签后
+          # 按说明文档的清单逐项验，本步不代替那一步。
+          python3 - "$CM_BUILD_DIR/ipa/cell-use-demo-unsigned.ipa" "$SKYDIVE_BUNDLE_ID" <<'PY'
+          import plistlib, sys, zipfile
+          ipa, main_id = sys.argv[1], sys.argv[2]
+          z = zipfile.ZipFile(ipa)
+          names = z.namelist()
+          assert not any(n.startswith("Payload/CellUseDemo.app/_CodeSignature/") for n in names), \
+              "unsigned artifact unexpectedly carries _CodeSignature"
+          assert not any(n.endswith("embedded.mobileprovision") for n in names), \
+              "unsigned artifact unexpectedly carries a provisioning profile"
+          app = "Payload/CellUseDemo.app/"
+          assert app + "CellUseDemo" in names, "main executable missing"
+          assert app + "Info.plist" in names, "main Info.plist missing"
+          info = plistlib.loads(z.read(app + "Info.plist"))
+          assert info["CFBundleIdentifier"] == main_id, \
+              f"main bundle id {info['CFBundleIdentifier']} != {main_id}"
+          wildcards = info.get("BGTaskSchedulerPermittedIdentifiers", [])
+          assert wildcards == [main_id + ".probe.*"], \
+              f"BGTask wildcard mismatch: {wildcards} (must equal final signed id + .probe.*)"
+          appexes = sorted({n[len(app):].split("/")[1]
+                            for n in names
+                            if n.startswith(app + "PlugIns/") and ".appex/" in n})
+          assert len(appexes) == 2, f"expected exactly 2 appex, got {appexes}"
+          by_suffix = {}
+          for ax in appexes:
+              ax_info = plistlib.loads(z.read(f"{app}PlugIns/{ax}/Info.plist"))
+              bid = ax_info["CFBundleIdentifier"]
+              assert bid.startswith(main_id + "."), f"appex id {bid} is not a child of {main_id}"
+              by_suffix[bid[len(main_id) + 1:]] = (ax, ax_info)
+          assert set(by_suffix) == {"tunnel", "activity"}, \
+              f"appex suffixes must be tunnel+activity, got {sorted(by_suffix)}"
+          tunnel_info = by_suffix["tunnel"][1]
+          ext = tunnel_info.get("NSExtension", {})
+          assert ext.get("NSExtensionPointIdentifier") == \
+              "com.apple.networkextension.packet-tunnel", "tunnel appex is not a packet-tunnel extension"
+          assert ext.get("NSExtensionPrincipalClass", "").endswith("PacketTunnelProvider"), \
+              "tunnel principal class missing"
+          print("Unsigned IPA structure OK:", 
+                {"main": main_id, "appexes": {k: v[0] for k, v in by_suffix.items()}})
+          PY
+
+      # 可选步（默认禁用）：若重签线最终包名与构建期 SKYDIVE_BUNDLE_ID 不同，
+      # 在把 IPA 交给重签线之前、且只能对未签名产物执行——它只改写主 App
+      # Info.plist 的 BGTaskSchedulerPermittedIdentifiers 一项，并自验
+      # 「除该项外零改动」。最终 id 从文件读入，不要把具体 id 写进构建日志。
+      # - name: Rewrite BGTask wildcard for final signing id (optional)
+      #   script: |
+      #     set -euo pipefail
+      #     printf '%s' "$SKYDIVE_FINAL_BUNDLE_ID" > "$CM_BUILD_DIR/final-bundle-id.txt"
+      #     python3 Scripts/configure-background-identifier.py \
+      #       --input "$CM_BUILD_DIR/ipa/cell-use-demo-unsigned.ipa" \
+      #       --output "$CM_BUILD_DIR/ipa/cell-use-demo-unsigned-bgid.ipa" \
+      #       --bundle-id-file "$CM_BUILD_DIR/final-bundle-id.txt"
+      #     rm -f "$CM_BUILD_DIR/final-bundle-id.txt"
+
+      # 可选步（默认禁用）：上游单元测试。build-macos.sh 在打包后跑
+      # `swift test` 与 `swift test --package-path Runtime`；其中含主机侧
+      # 诊断，失败定位成本高。原型首跑先关，链路通后单独开一个
+      # workflow 跑，不要绑在出包 workflow 里拖失败定位。
+      # - name: Run upstream unit tests (optional)
+      #   script: |
+      #     set -euo pipefail
+      #     swift test 2>&1 | tee "$CM_BUILD_DIR/ci-evidence/swift-test.log"
+      #     swift test --package-path Runtime 2>&1 | tee "$CM_BUILD_DIR/ci-evidence/swift-test-runtime.log"
+
+    artifacts:
+      - $CM_BUILD_DIR/ipa/cell-use-demo-unsigned.ipa
+      - $CM_BUILD_DIR/ipa/SHA256SUMS
+      - $CM_BUILD_DIR/ci-evidence/*.txt
+      - $CM_BUILD_DIR/ci-evidence/*.log
+    publishing:
+      email:
+        recipients:
+          - fafa920q@gmail.com
+        notify:
+          success: false
+          failure: true
